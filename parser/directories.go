@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 type DirectoryEntry struct {
@@ -60,7 +61,7 @@ func (self *FATContext) StatComponents(
 	components []string) (*DirectoryEntry, error) {
 	// Start at the root directory
 	stream := self.root_directory
-	directory_size := 512
+	directory_size := self.root_entries
 
 component_search:
 	for idx, component := range components {
@@ -87,7 +88,7 @@ component_search:
 						return nil, err
 					}
 					// Number of entries in this directory
-					directory_size = int(fat_stream.file_size()) / 32
+					directory_size = int(fat_stream.file_size() / 32)
 					stream = fat_stream
 
 					continue component_search
@@ -110,6 +111,15 @@ func (self *FATContext) listDirectory(
 	stream io.ReaderAt, number_of_entries int) []*DirectoryEntry {
 	results := []*DirectoryEntry{}
 
+	// Cap the number of entries to a safe maximum. file_size() for
+	// directories is derived from the cluster chain, but a corrupt
+	// chain that hits the volume-size bound still produces a large
+	// value; this prevents a runaway pre-allocation.
+	const maxDirectoryEntries = 65536
+	if number_of_entries > maxDirectoryEntries {
+		number_of_entries = maxDirectoryEntries
+	}
+
 	entries := ParseArray_FolderEntry(self.Profile, stream,
 		0, number_of_entries)
 
@@ -123,17 +133,31 @@ func (self *FATContext) listDirectory(
 	for idx, entry := range entries {
 		// fmt.Println(entry.DebugString())
 
-		if entry.Attribute().IsSet("LFN") {
+		// No entries are in use after the first free entry.
+		short_name := entry.Name()
+		if len(short_name) == 0 || short_name[0] == 0 {
+			break
+		}
+
+		// The LFN flag is a combination of the other flags so it is
+		// only set when all of its bits are.
+		attribute := entry.Attribute()
+		if attribute.Value&0x3f == 0x0f {
 			lfn_entry := self.Profile.LFNEntry(stream, entry.Offset)
 			current_name = append(current_name, name_fragment{
 				order: int(lfn_entry.Order()),
 				idx:   idx,
-				name:  lfn_entry.Name1() + lfn_entry.Name2() + lfn_entry.Name3(),
+				name:  lfn_entry.rawName(),
 			})
 			continue
 		}
 
-		name := ""
+		// The volume label is not a file.
+		if attribute.IsSet("VOLUME_ID") {
+			current_name = nil
+			continue
+		}
+
 		sort.Slice(current_name, func(i, j int) bool {
 			// If the order is the same in all parts then use the
 			// index as a tie breaker.
@@ -144,12 +168,16 @@ func (self *FATContext) listDirectory(
 			return current_name[i].order < current_name[j].order
 		})
 
+		// Decode all the fragments together because a surrogate pair
+		// may be split between them.
+		var utf []uint16
 		for _, fragment := range current_name {
-			name += fragment.name
+			for i := 0; i+1 < len(fragment.name); i += 2 {
+				utf = append(utf, uint16(fragment.name[i])|
+					uint16(fragment.name[i+1])<<8)
+			}
 		}
-
-		name = strings.SplitN(name, "\x00", 2)[0]
-		short_name := entry.Name()
+		name := strings.SplitN(string(utf16.Decode(utf)), "\x00", 2)[0]
 		extension := ""
 
 		if len(short_name) == 11 {
@@ -221,6 +249,13 @@ func (self *FATContext) listDirectory(
 	}
 
 	return results
+}
+
+// The undecoded UTF16 characters in this name fragment.
+func (self *LFNEntry) rawName() string {
+	return ParseString(self.Reader, self.Profile.Off_LFNEntry_Name1+self.Offset, 10) +
+		ParseString(self.Reader, self.Profile.Off_LFNEntry_Name2+self.Offset, 12) +
+		ParseString(self.Reader, self.Profile.Off_LFNEntry_Name3+self.Offset, 4)
 }
 
 func getAttributes(entry *FolderEntry) string {

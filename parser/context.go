@@ -32,6 +32,9 @@ type FATContext struct {
 	reserved_sectors int64
 
 	root_directory io.ReaderAt
+
+	// Number of entries in the root directory
+	root_entries int
 }
 
 func (self *FATContext) FATType() string {
@@ -44,17 +47,12 @@ func (self *FATContext) FATType() string {
 		return "FAT32"
 	}
 
-	total_clusters := self.total_sectors * self.Bytes_per_sector /
-		self.Bytes_per_cluster
-
-	if total_clusters < 4085 {
+	// Only the clusters in the data area count, not the sectors used
+	// by the reserved area, the FATs and the root directory.
+	if self.total_clusters < 4085 {
 		return "FAT12"
 	}
-
-	if total_clusters < 65525 {
-		return "FAT16"
-	}
-	return "FAT32"
+	return "FAT16"
 }
 
 func (self *FATContext) DebugString() string {
@@ -88,7 +86,7 @@ func (self *FATContext) ListDirectoryComponents(
 	components []string) ([]*DirectoryEntry, error) {
 
 	if len(components) == 0 {
-		return self.listDirectory(self.root_directory, 512), nil
+		return self.listDirectory(self.root_directory, self.root_entries), nil
 	}
 
 	stream, err := self.OpenComponents(components)
@@ -100,16 +98,7 @@ func (self *FATContext) ListDirectoryComponents(
 		return nil, errors.New("Not a directory")
 	}
 
-	// Cap the number of entries to a safe maximum. file_size() for
-	// directories is derived from the cluster chain, but a corrupt
-	// chain that hits the volume-size bound still produces a large
-	// value; this prevents a runaway pre-allocation.
-	const maxDirectoryEntries = 65536
-	directory_size := int(stream.file_size()) / 32
-	if directory_size > maxDirectoryEntries {
-		directory_size = maxDirectoryEntries
-	}
-	return self.listDirectory(stream, directory_size), nil
+	return self.listDirectory(stream, int(stream.file_size()/32)), nil
 }
 
 func (self *FATContext) ICat(first_cluster int32) (io.ReaderAt, error) {
@@ -151,18 +140,55 @@ func GetFATContext(reader io.ReaderAt) (*FATContext, error) {
 	result.number_of_fats = int64(result.MBR.Number_of_fats())
 	result.Bytes_per_cluster = result.Bytes_per_sector *
 		result.Sectors_per_cluster
+	if result.Sectors_per_cluster == 0 {
+		return nil, errors.New("invalid sectors_per_cluster")
+	}
 
 	result.total_sectors = int64(result.MBR.Small_sectors())
 	if result.total_sectors == 0 {
 		result.total_sectors = int64(result.MBR.Large_sectors())
 	}
 
-	root_directory := make([]byte, 512*32)
+	// The root directory has a fixed size in FAT12 and FAT16, and
+	// no space reserved for it in FAT32.
+	root_directory_size := int64(result.MBR.Root_entries()) * 32
+	result.root_dir_sectors = (root_directory_size +
+		result.Bytes_per_sector - 1) / result.Bytes_per_sector
+	result.data_sectors = result.total_sectors - result.reserved_sectors -
+		result.number_of_fats*result.sectors_per_fat -
+		result.root_dir_sectors
+	result.total_clusters = result.data_sectors / result.Sectors_per_cluster
+
+	// In FAT32 the root directory is a regular cluster chain.
+	if result.FAT32MBR != nil {
+		first_cluster := int32(result.FAT32MBR.ClusterOfRoot())
+		if first_cluster < 2 {
+			return nil, errors.New("invalid root cluster")
+		}
+
+		stream, err := NewFATReader(result, first_cluster)
+		if err != nil {
+			return nil, err
+		}
+
+		// Fail now if the root directory is not readable at all.
+		_, err = stream.ReadAt(make([]byte, 32), 0)
+		if err != nil {
+			return nil, err
+		}
+
+		result.root_directory = stream
+		result.root_entries = int(stream.file_size() / 32)
+		return result, nil
+	}
+
+	root_directory := make([]byte, root_directory_size)
 	_, err := reader.ReadAt(root_directory, result.rootOffset())
 	if err != nil {
 		return nil, err
 	}
 	result.root_directory = bytes.NewReader(root_directory)
+	result.root_entries = int(result.MBR.Root_entries())
 
 	return result, nil
 }

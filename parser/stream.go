@@ -2,6 +2,7 @@ package parser
 
 import (
 	"io"
+	"math/bits"
 )
 
 type FATReader struct {
@@ -95,6 +96,41 @@ func (self *FATReader) ReadAt(buff []byte, off int64) (int, error) {
 	return current_buff_offset, nil
 }
 
+// Check if the last cluster closes a loop in the chain and if so, keep
+// each cluster once. The last cluster is compared to the one at the
+// previous power of two (Brent's algorithm) so there is no need to
+// remember the clusters we have seen.
+func (self *FATReader) trimLoop(max_clusters int64) bool {
+	last := len(self.runs) - 1
+	if last < 1 {
+		return false
+	}
+
+	previous := 1<<(bits.Len(uint(last))-1) - 1
+
+	// The chain is too long but the loop is not found yet. The last
+	// cluster is already inside the loop, so look for it in the chain.
+	too_long := int64(len(self.runs)) > max_clusters
+	if too_long {
+		previous = last - 1
+		for previous >= 0 && self.runs[previous] != self.runs[last] {
+			previous--
+		}
+	}
+
+	if previous < 0 || self.runs[last] != self.runs[previous] {
+		return too_long
+	}
+
+	length := last - previous
+	start := 0
+	for self.runs[start] != self.runs[start+length] {
+		start++
+	}
+	self.runs = self.runs[:start+length]
+	return true
+}
+
 func (self *FATReader) readFAT12Entry(cluster int32) uint16 {
 	offset := cluster + cluster>>1 // Multiply by 1.5
 	value := ParseUint16(self.context.DiskReader,
@@ -135,7 +171,7 @@ func (self *FATReader) parseFAT12(first_cluster int32) error {
 		// The next cluster points outside the FAT, or the chain
 		// exceeds the volume cluster count — circular/corrupt chain.
 		if int64(next_cluster+next_cluster>>1) > end_of_fat ||
-			int64(len(self.runs)) > max_clusters {
+			self.trimLoop(max_clusters) {
 			break
 		}
 	}
@@ -161,7 +197,7 @@ func (self *FATReader) parseFAT16(first_cluster int32) error {
 		}
 
 		// This is a bad cluster - not sure what that means?
-		if next_cluster == 0xFFF7 || next_cluster <= 2 {
+		if next_cluster == 0xFFF7 || next_cluster < 2 {
 			break
 		}
 
@@ -171,7 +207,7 @@ func (self *FATReader) parseFAT16(first_cluster int32) error {
 		// The next cluster points outside the FAT, or the chain
 		// exceeds the volume cluster count — circular/corrupt chain.
 		if int64(next_cluster)*2 > end_of_fat ||
-			int64(len(self.runs)) > max_clusters {
+			self.trimLoop(max_clusters) {
 			break
 		}
 	}
@@ -197,7 +233,7 @@ func (self *FATReader) parseFAT32(first_cluster int32) error {
 		}
 
 		// This is a bad cluster - not sure what that means?
-		if next_cluster == 0x0FFFFF7 || next_cluster <= 2 {
+		if next_cluster == 0x0FFFFFF7 || next_cluster < 2 {
 			break
 		}
 
@@ -207,7 +243,7 @@ func (self *FATReader) parseFAT32(first_cluster int32) error {
 		// The next cluster points outside the FAT, or the chain
 		// exceeds the volume cluster count — circular/corrupt chain.
 		if int64(next_cluster)*2 > end_of_fat ||
-			int64(len(self.runs)) > max_clusters {
+			self.trimLoop(max_clusters) {
 			break
 		}
 	}
@@ -222,7 +258,9 @@ func NewFATReader(context *FATContext, first_cluster int32) (*FATReader, error) 
 		offset_to_fat:  int64(context.reserved_sectors * context.Bytes_per_sector),
 		total_fat_size: int64(context.sectors_per_fat * context.Bytes_per_sector),
 		// Clusters start after the root directory.
-		offset_to_data:    context.rootOffset() + int64(context.MBR.Root_entries()*32) - 2*context.Bytes_per_cluster,
+		offset_to_data: context.rootOffset() +
+			context.root_dir_sectors*context.Bytes_per_sector -
+			2*context.Bytes_per_cluster,
 		bytes_per_cluster: context.Bytes_per_cluster,
 		runs:              []int64{int64(first_cluster)},
 	}
